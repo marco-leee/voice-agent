@@ -4,6 +4,10 @@
 	"version": "0.0.1",
 	"type": "module",
 	"scripts": {
+		"copy:vad-assets": "bash scripts/copy-vad-assets.sh",
+		"build:worklet": "vite build --config vite.worklet.config.ts",
+		"predev": "bun run copy:vad-assets && bun run build:worklet",
+		"prebuild": "bun run copy:vad-assets && bun run build:worklet",
 		"dev": "vite dev",
 		"build": "vite build",
 		"preview": "vite preview",
@@ -33,7 +37,9 @@
 	},
 	"dependencies": {
 		"@huggingface/transformers": "^4.1.0",
+		"@jitsi/rnnoise-wasm": "^0.2.1",
 		"@ricky0123/vad-web": "^0.0.30",
+		"onnxruntime-web": "^1.24.3",
 		"@tailwindcss/vite": "^4.2.3",
 		"kokoro-js": "^1.2.1",
 		"tailwindcss": "^4.2.3",
