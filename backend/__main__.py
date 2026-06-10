@@ -46,6 +46,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
 )
 from pipecat.runner.livekit import configure
 from pipecat.services.kokoro.tts import KokoroTTSService
+from pipecat.services.openrouter.llm import OpenRouterLLMService
 from pipecat.transcriptions.language import Language
 from pipecat.transports.livekit.transport import LiveKitParams, LiveKitTransport
 from pipecat.workers.runner import WorkerRunner
@@ -54,14 +55,9 @@ from pipecat.observers.startup_timing_observer import StartupTimingObserver
 from pipecat.observers.turn_tracking_observer import TurnTrackingObserver
 from pipecat.observers.user_bot_latency_observer import UserBotLatencyObserver
 
-from agent.graph import build_companion_graph
-from agent.llm_client import OpenRouterClient
-from agent.memory.store import InMemoryMemoryStore
-from agent.processor import CompanionAgentProcessor
-from agent.tools import ToolRegistry
 from services.recording_storage import LocalRecordingStorage
 from services.room_audio_recorder import RoomAudioRecorder, RoomAudioRecorderSettings
-from services.together_stt import STREAMING_MODEL_TTFS_P99, TogetherAISTTService
+from services.together_stt import TogetherAISTTService
 from datetime import datetime
 
 logger.remove(0)
@@ -97,36 +93,34 @@ async def main():
 
     stt = TogetherAISTTService(
         api_key=os.environ["TOGETHER_API_KEY"],
-        ttfs_p99_latency=STREAMING_MODEL_TTFS_P99,
         settings=TogetherAISTTService.Settings(
             model="nvidia/nemotron-3.5-asr-streaming-0.6b",
             language=Language.EN,
         ),
     )
-    memory_store = InMemoryMemoryStore()
-    llm_client = OpenRouterClient(model="deepseek/deepseek-v4-flash")
-    tool_registry = ToolRegistry()
-    tool_registry.register_direct_function(
-        get_current_time, cancel_on_interruption=True, timeout_secs=10.0
-    )
-    companion = CompanionAgentProcessor(
-        room_id=room_name,
-        memory_store=memory_store,
-        graph=build_companion_graph(
-            llm_client=llm_client,
-            memory_store=memory_store,
-            tool_registry=tool_registry,
+    llm = OpenRouterLLMService(
+        api_key=os.environ["OPENROUTER_API_KEY"],
+        settings=OpenRouterLLMService.Settings(
+            model="deepseek/deepseek-v4-flash",
+            system_instruction=(
+                "You are a helpful voice assistant. Keep responses brief and conversational. "
+                "Your responses will be spoken aloud, so avoid emojis, bullet points, or "
+                "other formatting that cannot be spoken."
+            ),
         ),
-        llm_client=llm_client,
-        tool_registry=tool_registry,
     )
     tts = KokoroTTSService(
         settings=KokoroTTSService.Settings(voice="af_heart"),
     )
 
+    # Tools need to be registered with the LLM and the context
     tools = ToolsSchema(
         standard_tools=[get_current_time],
         custom_tools={},
+    )
+
+    llm.register_direct_function(
+        get_current_time, cancel_on_interruption=True, timeout_secs=10.0
     )
 
     context = LLMContext(tools=tools)
@@ -148,7 +142,6 @@ async def main():
                     ),
                 ],
             ),
-            user_turn_stop_timeout=30.0,
             user_idle_timeout=5.0,  # Auto detect user idle timeout
         ),
         assistant_params=LLMAssistantAggregatorParams(
@@ -169,7 +162,7 @@ async def main():
             transport.input(),
             stt,
             user_aggregator,
-            companion,
+            llm,
             tts,
             transport.output(),
             recorder,
@@ -199,17 +192,6 @@ async def main():
             UserBotLatencyObserver(),
         ],
     )
-
-    @user_aggregator.event_handler("on_user_turn_inference_triggered")
-    async def on_user_turn_inference_triggered(aggregator, strategy):
-        logger.debug(f"Companion agent inference triggered (strategy={strategy})")
-
-    @user_aggregator.event_handler("on_user_turn_stop_timeout")
-    async def on_user_turn_stop_timeout(aggregator):
-        logger.warning(
-            "User turn stop timeout fired before STT/turn strategy finalized; "
-            "waiting for transcription"
-        )
 
     @user_aggregator.event_handler("on_user_turn_idle")
     async def on_user_turn_idle(aggregator):

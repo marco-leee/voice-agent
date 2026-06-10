@@ -1,6 +1,5 @@
 """Together AI real-time speech-to-text service."""
 
-import asyncio
 import base64
 import json
 import urllib.parse
@@ -41,8 +40,6 @@ except ModuleNotFoundError:
 TOGETHER_SAMPLE_RATE = 16000
 TOGETHER_DEFAULT_MODEL = "openai/whisper-large-v3"
 TOGETHER_DEFAULT_TTFS_P99 = 1.5
-STREAMING_MODEL_TTFS_P99 = 15.0
-DELTA_FINALIZE_DEBOUNCE_SECS = 0.8
 
 
 @dataclass
@@ -117,10 +114,6 @@ class TogetherAISTTService(WebsocketSTTService):
         self._session_ready = False
         self._resampler = create_stream_resampler()
         self._server_vad_enabled = turn_detection is not False
-        self._awaiting_final_transcript = False
-        self._latest_delta = ""
-        self._finalized_for_commit = False
-        self._finalize_delta_task: asyncio.Task | None = None
 
     def language_to_service_language(self, language: Language) -> str | None:
         return language_to_whisper_language(language)
@@ -155,8 +148,6 @@ class TogetherAISTTService(WebsocketSTTService):
 
         if not self._server_vad_enabled:
             if isinstance(frame, VADUserStartedSpeakingFrame):
-                self._latest_delta = ""
-                self._finalized_for_commit = False
                 await self.start_processing_metrics()
             elif isinstance(frame, VADUserStoppedSpeakingFrame):
                 await self._commit_audio_buffer()
@@ -169,9 +160,6 @@ class TogetherAISTTService(WebsocketSTTService):
 
     async def _disconnect(self):
         await super()._disconnect()
-        if self._finalize_delta_task:
-            await self.cancel_task(self._finalize_delta_task)
-            self._finalize_delta_task = None
         if self._receive_task:
             await self.cancel_task(self._receive_task, timeout=1.0)
             self._receive_task = None
@@ -286,9 +274,6 @@ class TogetherAISTTService(WebsocketSTTService):
         await self._send_audio(silence)
 
     async def _commit_audio_buffer(self):
-        self._awaiting_final_transcript = True
-        self._finalized_for_commit = False
-        logger.debug("Together AI: committing audio buffer for transcription")
         await self._ws_send({"type": "input_audio_buffer.commit"})
 
     async def _receive_messages(self):
@@ -317,14 +302,11 @@ class TogetherAISTTService(WebsocketSTTService):
             elif evt_type == "input_audio_buffer.speech_stopped":
                 await self._handle_speech_stopped(evt)
             elif evt_type == "input_audio_buffer.committed":
-                logger.debug(
-                    f"Together AI: audio buffer committed (item_id={evt.get('item_id', '')})"
-                )
-                self._awaiting_final_transcript = True
+                logger.trace(f"Audio buffer committed: item_id={evt.get('item_id', '')}")
             elif evt_type == "error":
                 await self._handle_error(evt)
             else:
-                logger.debug(f"Together AI unhandled event: {evt_type}")
+                logger.trace(f"Unhandled Together AI event: {evt_type}")
 
     async def _handle_session_created(self, evt: dict):
         logger.debug("Together AI transcription session created, sending configuration")
@@ -336,61 +318,29 @@ class TogetherAISTTService(WebsocketSTTService):
 
     async def _handle_transcription_delta(self, evt: dict):
         delta = evt.get("delta", "")
-        if not delta:
-            return
-
-        # Streaming models (e.g. nemotron) may only emit deltas, not completed.
-        self._latest_delta = delta
-        await self.push_frame(
-            InterimTranscriptionFrame(
-                delta,
-                self._user_id,
-                time_now_iso8601(),
-                result=evt,
+        if delta:
+            await self.push_frame(
+                InterimTranscriptionFrame(
+                    delta,
+                    self._user_id,
+                    time_now_iso8601(),
+                    result=evt,
+                )
             )
-        )
-        if self._awaiting_final_transcript and not self._finalized_for_commit:
-            await self._schedule_delta_finalize()
-
-    async def _schedule_delta_finalize(self) -> None:
-        if self._finalize_delta_task:
-            await self.cancel_task(self._finalize_delta_task)
-        self._finalize_delta_task = self.create_task(self._finalize_delta_after_debounce())
-
-    async def _finalize_delta_after_debounce(self) -> None:
-        try:
-            await asyncio.sleep(DELTA_FINALIZE_DEBOUNCE_SECS)
-            await self._emit_final_transcription(self._latest_delta, source="delta")
-        except asyncio.CancelledError:
-            pass
-        finally:
-            self._finalize_delta_task = None
-
-    async def _emit_final_transcription(self, transcript: str, *, source: str) -> None:
-        text = transcript.strip()
-        if self._finalized_for_commit or not text:
-            return
-
-        self._finalized_for_commit = True
-        self._awaiting_final_transcript = False
-        logger.debug(f"Together AI final transcript ({source}): {text[:120]}")
-        await self.push_frame(
-            TranscriptionFrame(
-                text,
-                self._user_id,
-                time_now_iso8601(),
-                result={"source": source, "transcript": text},
-            )
-        )
-        await self._handle_transcription_trace(text, True)
-        await self.stop_processing_metrics()
 
     async def _handle_transcription_completed(self, evt: dict):
-        if self._finalize_delta_task:
-            await self.cancel_task(self._finalize_delta_task)
-            self._finalize_delta_task = None
-        transcript = evt.get("transcript", "") or self._latest_delta
-        await self._emit_final_transcription(transcript, source="completed")
+        transcript = evt.get("transcript", "")
+        if transcript:
+            await self.push_frame(
+                TranscriptionFrame(
+                    transcript,
+                    self._user_id,
+                    time_now_iso8601(),
+                    result=evt,
+                )
+            )
+            await self._handle_transcription_trace(transcript, True)
+            await self.stop_processing_metrics()
 
     @traced_stt
     async def _handle_transcription_trace(
